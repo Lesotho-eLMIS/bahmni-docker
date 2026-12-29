@@ -158,7 +158,7 @@ class SaleOrderLine(models.Model):
             )
 
         program = self._get_elmis_dispense_program(product=resolved_product)
-        location = self.env["elmis.inventory.sync"]._get_configured_mirror_location()
+        facility_code = self._get_elmis_dispense_facility_code()
         quantity = self._get_elmis_dispense_quantity()
         if quantity <= 0:
             raise UserError(_("eLMIS dispenses must have a positive quantity."))
@@ -166,7 +166,7 @@ class SaleOrderLine(models.Model):
 
         return {
             "transaction_type": "DISPENSE",
-            "facility_code": location.elmis_facility_code,
+            "facility_code": facility_code,
             "program_id": program.id,
             "elmis_orderable_id": resolved_product.id,
             "lot_id": resolved_lot.id,
@@ -187,6 +187,54 @@ class SaleOrderLine(models.Model):
             if self._is_prepack_dispense()
             else 1.0,
         }
+
+    def _get_elmis_dispense_source_locations(self):
+        """Return where the dispensed stock came from, most reliable source first."""
+        self.ensure_one()
+        delivered_from = self.move_ids.filtered(
+            lambda move: move.state == "done"
+        ).move_line_ids.filtered(
+            lambda move_line: move_line.state == "done"
+            and move_line.product_id == self.product_id
+            and move_line.location_id.usage == "internal"
+            and move_line.location_dest_id.usage == "customer"
+        ).location_id
+        if delivered_from:
+            return delivered_from
+
+        # No completed delivery (manual delivery): use the dispensing shop.
+        shop = self.order_id.shop_id
+        return shop.location_id if shop else self.env["stock.location"]
+
+    def _get_elmis_dispense_facility_code(self):
+        self.ensure_one()
+        codes = set()
+        for source_location in self._get_elmis_dispense_source_locations():
+            # Shelves and bins report under their nearest eLMIS facility.
+            location = source_location
+            while location and not location.elmis_facility_code:
+                location = location.location_id
+            if location:
+                codes.add(location.elmis_facility_code)
+
+        if not codes:
+            # Only safe to assume a facility when a single one is configured.
+            mirrors = self.env["elmis.inventory.sync"]._get_configured_mirror_locations()
+            codes = set(mirrors.mapped("elmis_facility_code"))
+
+        if len(codes) != 1:
+            raise UserError(
+                _(
+                    "Cannot determine which eLMIS facility %(product)s was dispensed "
+                    "from (candidates: %(codes)s). Dispense from a single location "
+                    "that has an eLMIS facility code."
+                )
+                % {
+                    "product": self.product_id.display_name,
+                    "codes": ", ".join(sorted(codes)) or _("none"),
+                }
+            )
+        return codes.pop()
 
     def _get_elmis_dispense_program(self, product=None):
         self.ensure_one()
