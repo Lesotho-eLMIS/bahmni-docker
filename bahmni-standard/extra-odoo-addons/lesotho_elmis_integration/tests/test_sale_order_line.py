@@ -9,7 +9,6 @@ class TestSaleOrderLineElmisSelection(TransactionCase):
         super().setUpClass()
         cls.unit_uom = cls.env.ref("uom.product_uom_unit")
         cls.partner = cls.env["res.partner"].create({"name": "Test Patient"})
-        cls.shop = cls.env["sale.shop"].search([], limit=1)
         cls.stock_location = cls.env.ref("stock.stock_location_stock")
         cls.mirror_location = cls.env["stock.location"].create(
             {
@@ -22,6 +21,37 @@ class TestSaleOrderLineElmisSelection(TransactionCase):
         cls.env["ir.config_parameter"].sudo().set_param(
             "lesotho_elmis_integration.mirror_location_id",
             cls.mirror_location.id,
+        )
+        # A second configured facility, listed after the first one.
+        cls.fast_track_location = cls.env["stock.location"].create(
+            {
+                "name": "eLMIS Test Fast Track",
+                "usage": "internal",
+                "location_id": cls.stock_location.id,
+                "elmis_facility_code": "A2681-ft",
+            }
+        )
+        cls.env["ir.config_parameter"].sudo().set_param(
+            "lesotho_elmis_integration.mirror_location_ids",
+            "%s,%s" % (cls.mirror_location.id, cls.fast_track_location.id),
+        )
+        warehouse = cls.env["stock.warehouse"].search(
+            [("company_id", "=", cls.env.company.id)], limit=1
+        )
+        shop_template = cls.env["sale.shop"].search([], limit=1)
+        cls.shop = shop_template.copy(
+            {
+                "name": "eLMIS Test Shop",
+                "warehouse_id": warehouse.id,
+                "location_id": cls.mirror_location.id,
+            }
+        )
+        cls.fast_track_shop = shop_template.copy(
+            {
+                "name": "eLMIS Test Fast Track Shop",
+                "warehouse_id": warehouse.id,
+                "location_id": cls.fast_track_location.id,
+            }
         )
         cls.program_art = cls.env.ref("lesotho_elmis_integration.elmis_program_art")
         cls.program_em = cls.env.ref("lesotho_elmis_integration.elmis_program_em")
@@ -369,6 +399,113 @@ class TestSaleOrderLineElmisSelection(TransactionCase):
             product_uom_qty=1,
             dispensing_batch_number=self.unmapped_prepack_lot.name,
         )
+
+        with self.assertRaises(UserError):
+            line.write({"dispensed": True})
+
+    def _create_elmis_line(self, shop, quantity=5):
+        line = self._create_line(
+            product_id=self.elmis_product.id,
+            elmis_product_id=self.elmis_product.id,
+            elmis_lot_id=self.elmis_lot.id,
+            elmis_program_id=self.program_art.id,
+            product_uom_qty=quantity,
+        )
+        line.order_id.shop_id = shop
+        return line
+
+    def _deliver_line(self, line, location):
+        """Record a completed delivery for the line from the given location."""
+        customer_location = self.env.ref("stock.stock_location_customers")
+        self.env["stock.quant"]._update_available_quantity(
+            self.elmis_product, location, line.product_uom_qty, lot_id=self.elmis_lot
+        )
+        move = self.env["stock.move"].create(
+            {
+                "name": line.name,
+                "product_id": self.elmis_product.id,
+                "product_uom_qty": line.product_uom_qty,
+                "product_uom": self.unit_uom.id,
+                "location_id": location.id,
+                "location_dest_id": customer_location.id,
+                "sale_line_id": line.id,
+                "move_line_ids": [
+                    (
+                        0,
+                        0,
+                        {
+                            "product_id": self.elmis_product.id,
+                            "product_uom_id": self.unit_uom.id,
+                            "lot_id": self.elmis_lot.id,
+                            "qty_done": line.product_uom_qty,
+                            "location_id": location.id,
+                            "location_dest_id": customer_location.id,
+                        },
+                    )
+                ],
+            }
+        )
+        move._action_confirm(merge=False)
+        move._action_done()
+        self.assertEqual(move.state, "done")
+
+    def _get_outbox(self, line):
+        return self.env["elmis.outbox"].search(
+            [("source_sale_order_line_id", "=", line.id)]
+        )
+
+    def test_dispense_reports_the_facility_stock_was_delivered_from(self):
+        # The shop deliberately disagrees: the completed delivery must win.
+        line = self._create_elmis_line(self.shop)
+        self._deliver_line(line, self.fast_track_location)
+
+        line.write({"dispensed": True})
+
+        self.assertEqual(self._get_outbox(line).facility_code, "A2681-ft")
+
+    def test_each_facility_reports_its_own_dispenses(self):
+        for shop, location, code in (
+            (self.shop, self.mirror_location, "A2681-cp"),
+            (self.fast_track_shop, self.fast_track_location, "A2681-ft"),
+        ):
+            line = self._create_elmis_line(shop)
+            self._deliver_line(line, location)
+            line.write({"dispensed": True})
+            self.assertEqual(self._get_outbox(line).facility_code, code)
+
+    def test_dispense_from_shelf_reports_parent_facility(self):
+        shelf = self.env["stock.location"].create(
+            {
+                "name": "Shelf 1",
+                "usage": "internal",
+                "location_id": self.fast_track_location.id,
+            }
+        )
+        line = self._create_elmis_line(self.shop)
+        self._deliver_line(line, shelf)
+
+        line.write({"dispensed": True})
+
+        self.assertEqual(self._get_outbox(line).facility_code, "A2681-ft")
+
+    def test_dispense_without_delivery_reports_shop_facility(self):
+        line = self._create_elmis_line(self.fast_track_shop)
+
+        line.write({"dispensed": True})
+
+        self.assertEqual(self._get_outbox(line).facility_code, "A2681-ft")
+
+    def test_unknown_facility_is_never_guessed_between_several(self):
+        self.stock_location.elmis_facility_code = False
+        unmapped = self.env["stock.location"].create(
+            {
+                "name": "Unmapped",
+                "usage": "internal",
+                "location_id": self.stock_location.id,
+            }
+        )
+        self.shop.location_id = unmapped
+        line = self._create_elmis_line(self.shop)
 
         with self.assertRaises(UserError):
             line.write({"dispensed": True})
