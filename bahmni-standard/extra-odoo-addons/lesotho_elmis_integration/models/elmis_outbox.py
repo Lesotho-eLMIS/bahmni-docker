@@ -600,7 +600,7 @@ class ElmisOutbox(models.Model):
                     "error_message": False,
                 }
             )
-            self._post_public_stock_event()
+            self._post_stock_event()
         except Exception as exc:
             self.write(
                 {
@@ -619,16 +619,25 @@ class ElmisOutbox(models.Model):
         )
         return True
 
-    def _post_public_stock_event(self):
+    def _post_stock_event(self):
+        """Submit through the standard endpoint, which identifies records by UUID.
+
+        ``public/stockEvents`` looks lots up by code alone and fails with HTTP 500
+        when several eLMIS products share a lot code.
+        """
         self.ensure_one()
         sync_service = self.env["elmis.inventory.sync"]
         params = sync_service._get_elmis_config()
         token = params["api_token"] or sync_service._get_elmis_access_token(params)
-        payload = json.dumps(self.to_public_stock_event_payload()).encode("utf-8")
+        facility = self._get_elmis_facility(params["base_url"], token)
+        reason_id = self._get_elmis_reason_id(params["base_url"], token, facility)
+        payload = json.dumps(
+            self.to_stock_event_payload(facility["id"], reason_id)
+        ).encode("utf-8")
 
         return sync_service._elmis_request_json(
             params["base_url"],
-            "public/stockEvents",
+            "stockEvents",
             method="POST",
             headers={
                 "Authorization": "Bearer %s" % token,
@@ -637,35 +646,94 @@ class ElmisOutbox(models.Model):
             data=payload,
         )
 
-    def to_public_stock_event_payload(self):
+    def _get_elmis_facility(self, base_url, token):
         self.ensure_one()
-        product_code = self.elmis_orderable_id.elmis_product_code
-        if not product_code:
-            raise UserError(_("Outbox event is missing an eLMIS product code."))
-        if not self.program_id.code:
-            raise UserError(_("Outbox event is missing an eLMIS program code."))
+        sync_service = self.env["elmis.inventory.sync"]
+        response = sync_service._elmis_get_json(
+            base_url, "facilities/full", token, {"code": self.facility_code, "size": 100}
+        )
+        # The code filter may return partial matches; never post to one of those.
+        matches = [
+            facility
+            for facility in sync_service._extract_page_content(response)
+            if facility.get("code") == self.facility_code
+        ]
+        if len(matches) != 1:
+            raise UserError(
+                _("Expected one eLMIS facility with code %(code)s but found %(count)s.")
+                % {"code": self.facility_code, "count": len(matches)}
+            )
+        return matches[0]
+
+    def _get_elmis_reason_id(self, base_url, token, facility):
+        self.ensure_one()
+        sync_service = self.env["elmis.inventory.sync"]
+        reason_name = self.adjustment_reason or "Consumed"
+        response = sync_service._elmis_get_json(
+            base_url,
+            "validReasons",
+            token,
+            {
+                "program": self._get_elmis_program_id(),
+                "facilityType": (facility.get("type") or {}).get("id"),
+            },
+        )
+        reasons = [
+            assignment.get("reason") or {}
+            for assignment in sync_service._extract_page_content(response)
+        ]
+        reason_ids = {
+            reason.get("id") for reason in reasons if reason.get("name") == reason_name
+        }
+        if len(reason_ids) != 1:
+            raise UserError(
+                _(
+                    "Expected one valid eLMIS reason named %(reason)s for facility "
+                    "%(facility)s and program %(program)s but found %(count)s."
+                )
+                % {
+                    "reason": reason_name,
+                    "facility": self.facility_code,
+                    "program": self.program_id.code,
+                    "count": len(reason_ids),
+                }
+            )
+        return reason_ids.pop()
+
+    def _get_elmis_program_id(self):
+        self.ensure_one()
+        if not self.program_id.elmis_program_id:
+            raise UserError(_("Outbox event is missing an eLMIS program ID."))
+        return self.program_id.elmis_program_id
+
+    def to_stock_event_payload(self, facility_id, reason_id):
+        self.ensure_one()
+        orderable_id = self.elmis_orderable_id.elmis_orderable_id
+        if not orderable_id:
+            raise UserError(_("Outbox event is missing an eLMIS orderable ID."))
+
+        line_item = {
+            "orderableId": orderable_id,
+            "occurredDate": self._get_public_occurred_date(),
+            "quantity": self._get_public_quantity(),
+            "reasonId": reason_id,
+        }
+        if self.lot_id:
+            if not self.lot_id.elmis_lot_id:
+                raise UserError(
+                    _("Lot %(lot)s is missing its eLMIS lot ID.")
+                    % {"lot": self.lot_id.name}
+                )
+            line_item["lotId"] = self.lot_id.elmis_lot_id
 
         return {
-            "facility": self.facility_code,
-            "program": self.program_id.code,
+            "facilityId": facility_id,
+            "programId": self._get_elmis_program_id(),
             "signature": "Odoo",
             "documentNumber": self.prescription_ref or self.message_id,
-            "items": [
-                {
-                    "orderable": product_code,
-                    "lot": self._get_public_lot_code(),
-                    "occurredDate": self._get_public_occurred_date(),
-                    "quantity": self._get_public_quantity(),
-                    "reason": self.adjustment_reason or "Consumed",
-                }
-            ],
+            "active": True,
+            "lineItems": [line_item],
         }
-
-    def _get_public_lot_code(self):
-        self.ensure_one()
-        if not self.lot_id:
-            return None
-        return self.lot_id.elmis_lot_number or self.lot_id.name
 
     def _get_public_occurred_date(self):
         self.ensure_one()
@@ -676,5 +744,5 @@ class ElmisOutbox(models.Model):
         self.ensure_one()
         rounded_quantity = int(round(self.quantity))
         if not float_is_zero(self.quantity - rounded_quantity, precision_digits=6):
-            raise UserError(_("eLMIS public stock events require whole-number quantities."))
+            raise UserError(_("eLMIS stock events require whole-number quantities."))
         return rounded_quantity

@@ -14,6 +14,7 @@ class TestElmisOutbox(TransactionCase):
         super().setUpClass()
         cls.unit_uom = cls.env.ref("uom.product_uom_unit")
         cls.program = cls.env.ref("lesotho_elmis_integration.elmis_program_art")
+        cls.program.elmis_program_id = "11111111-1111-1111-1111-111111111111"
         cls.product = cls._create_elmis_product()
         cls.lot = cls.env["stock.lot"].create(
             {
@@ -114,33 +115,45 @@ class TestElmisOutbox(TransactionCase):
         with self.assertRaises(UserError):
             event.unlink()
 
-    def test_dispense_builds_public_stock_event_payload(self):
+    def test_dispense_builds_stock_event_payload_with_ids(self):
         event = self._create_outbox()
 
         self.assertEqual(
-            event.to_public_stock_event_payload(),
+            event.to_stock_event_payload("facility-uuid", "reason-uuid"),
             {
-                "facility": "A2681-cp",
-                "program": "art",
+                "facilityId": "facility-uuid",
+                "programId": "11111111-1111-1111-1111-111111111111",
                 "signature": "Odoo",
                 "documentNumber": "RX-2026-0001",
-                "items": [
+                "active": True,
+                "lineItems": [
                     {
-                        "orderable": "ARV-TDF300-TAB",
-                        "lot": "LOT-ART-001",
+                        "orderableId": "66666666-6666-6666-6666-666666666666",
+                        "lotId": "55555555-5555-5555-5555-555555555555",
                         "occurredDate": "2026-05-29",
                         "quantity": 30,
-                        "reason": "Consumed",
+                        "reasonId": "reason-uuid",
                     }
                 ],
             },
         )
 
+    def test_payload_without_lot_omits_lot_id(self):
+        payload = self._create_outbox(lot_id=False).to_stock_event_payload("f", "r")
+
+        self.assertNotIn("lotId", payload["lineItems"][0])
+
+    def test_payload_rejects_lot_without_elmis_id(self):
+        self.lot.elmis_lot_id = False
+
+        with self.assertRaises(UserError):
+            self._create_outbox().to_stock_event_payload("f", "r")
+
     def test_payload_uses_message_id_when_prescription_ref_is_missing(self):
         event = self._create_outbox(prescription_ref=False)
 
         self.assertEqual(
-            event.to_public_stock_event_payload()["documentNumber"],
+            event.to_stock_event_payload("f", "r")["documentNumber"],
             event.message_id,
         )
 
@@ -148,7 +161,7 @@ class TestElmisOutbox(TransactionCase):
         event = self._create_outbox(quantity=1.5)
 
         with self.assertRaises(UserError):
-            event.to_public_stock_event_payload()
+            event.to_stock_event_payload("f", "r")
 
     def test_aggregate_consumption_groups_prepack_events_by_parent_product_and_lot(self):
         first = self._create_outbox(
@@ -189,7 +202,7 @@ class TestElmisOutbox(TransactionCase):
         self.assertEqual(aggregate[0]["prepack_event_count"], 2)
         self.assertEqual(set(aggregate[0]["event_ids"]), {first.id, second.id})
 
-    def test_submit_to_elmis_posts_public_stock_event_and_marks_delivered(self):
+    def test_submit_to_elmis_posts_stock_event_and_marks_delivered(self):
         event = self._create_outbox()
         params = self.env["ir.config_parameter"].sudo()
         params.set_param("lesotho_elmis_integration.base_url", "https://dev.elmis.gov.ls/api/")
@@ -216,7 +229,22 @@ class TestElmisOutbox(TransactionCase):
                     "data": data,
                 }
             )
-            return {"id": "stock-event-id"}
+            if path == "facilities/full":
+                # eLMIS may list a partial match first.
+                return {
+                    "content": [
+                        {"id": "wrong", "code": "A2681-cp2", "type": {"id": "type"}},
+                        {"id": "facility-uuid", "code": "A2681-cp", "type": {"id": "type"}},
+                    ]
+                }
+            if path == "validReasons":
+                self.assertEqual(query["facilityType"], "type")
+                self.assertEqual(query["program"], self.program.elmis_program_id)
+                return [
+                    {"reason": {"id": "other-uuid", "name": "Damage"}},
+                    {"reason": {"id": "reason-uuid", "name": "Consumed"}},
+                ]
+            return "stock-event-id"
 
         sync_service = self.env["elmis.inventory.sync"]
         with patch.object(type(sync_service), "_elmis_request_json", fake_request_json):
@@ -231,16 +259,60 @@ class TestElmisOutbox(TransactionCase):
         self.assertTrue(event.delivered_at)
         self.assertFalse(event.error_message)
 
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["base_url"], "https://dev.elmis.gov.ls/api/")
-        self.assertEqual(calls[0]["path"], "public/stockEvents")
-        self.assertEqual(calls[0]["method"], "POST")
-        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer test-token")
-        self.assertEqual(calls[0]["headers"]["Content-Type"], "application/json")
+        posts = [call for call in calls if call["method"] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["base_url"], "https://dev.elmis.gov.ls/api/")
+        self.assertEqual(posts[0]["path"], "stockEvents")
+        self.assertEqual(posts[0]["headers"]["Authorization"], "Bearer test-token")
+        self.assertEqual(posts[0]["headers"]["Content-Type"], "application/json")
         self.assertEqual(
-            json.loads(calls[0]["data"].decode("utf-8")),
-            event.to_public_stock_event_payload(),
+            json.loads(posts[0]["data"].decode("utf-8")),
+            event.to_stock_event_payload("facility-uuid", "reason-uuid"),
         )
+
+    def _submit_with_reference_data(self, event, facilities, reasons):
+        params = self.env["ir.config_parameter"].sudo()
+        params.set_param("lesotho_elmis_integration.base_url", "https://dev.elmis.gov.ls/api/")
+        params.set_param("lesotho_elmis_integration.program_codes", "art")
+        params.set_param("lesotho_elmis_integration.api_token", "test-token")
+        posts = []
+
+        def fake_request_json(service, base_url, path, method="GET", **kwargs):
+            if method == "POST":
+                posts.append(path)
+                return "stock-event-id"
+            return {"facilities/full": {"content": facilities}, "validReasons": reasons}[path]
+
+        sync_service = self.env["elmis.inventory.sync"]
+        with patch.object(type(sync_service), "_elmis_request_json", fake_request_json):
+            event.submit_to_elmis()
+        return posts
+
+    def test_submit_never_posts_to_a_partially_matching_facility(self):
+        event = self._create_outbox()
+
+        posts = self._submit_with_reference_data(
+            event,
+            [{"id": "wrong", "code": "A2681-cp2", "type": {"id": "type"}}],
+            [{"reason": {"id": "reason-uuid", "name": "Consumed"}}],
+        )
+
+        self.assertEqual(posts, [])
+        self.assertEqual(event.status, "FAILED")
+        self.assertIn("A2681-cp", event.error_message)
+
+    def test_submit_does_not_post_when_reason_is_not_valid(self):
+        event = self._create_outbox()
+
+        posts = self._submit_with_reference_data(
+            event,
+            [{"id": "facility-uuid", "code": "A2681-cp", "type": {"id": "type"}}],
+            [{"reason": {"id": "other-uuid", "name": "Damage"}}],
+        )
+
+        self.assertEqual(posts, [])
+        self.assertEqual(event.status, "FAILED")
+        self.assertIn("Consumed", event.error_message)
 
     def test_submit_to_elmis_marks_failed_and_records_error(self):
         event = self._create_outbox()
